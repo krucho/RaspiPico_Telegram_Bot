@@ -2,9 +2,16 @@
 
 Control de secuencias GPIO mediante Telegram con foco en estabilidad 24/7.
 
-La versión recomendada actualmente es `telegram_bot_pico_V3.0.5`.
+La versión recomendada actualmente es `telegram_bot_pico_V3.1`.
 
-## Qué incluye (V3.0.5)
+## Qué cambia en V3.1
+
+- Arranque tolerante a cortes: si vuelve la luz antes que WiFi/Internet, el firmware ya no queda atrapado en `setup()` y sigue reintentando desde `loop()`.
+- Cola de Telegram segura: al recuperar conexión descarta mensajes acumulados durante el corte antes de volver a operar.
+- Programados anti-duplicado: una apertura/cierre programado se marca como consumido antes de mover salidas, evitando doble ejecución si hay reset durante la secuencia.
+- Alerta de reinicio pendiente: si no puede enviarse al arranque, se intenta cuando vuelve internet.
+
+## Qué incluye (V3.1)
 
 - Control de secuencias `OPEN` y `CLOSE` con confirmación.
 - Programación por horario: `/open HHMM` y `/close HHMM` (con o sin espacio, por ejemplo `/open900`).
@@ -48,11 +55,11 @@ Desde `Administrar Bibliotecas`, instalar `UniversalTelegramBot` de Brian Lough.
 
 Abrí el sketch principal:
 
-`telegram_bot_pico_V3.0.5/telegram_bot_pico_V3.0.5.ino`
+`telegram_bot_pico_V3.1/telegram_bot_pico_V3.1.ino`
 
 ### 4) Configurar `config.h`
 
-Editar `telegram_bot_pico_V3.0.5/config.h`:
+Editar `telegram_bot_pico_V3.1/config.h`:
 
 ```cpp
 const char* WIFI_SSID = "TU_SSID";
@@ -102,7 +109,7 @@ const int NUM_REBOOT_ALERT_USERS = sizeof(REBOOT_ALERT_USERS) / sizeof(REBOOT_AL
 - Durante corte de internet no consulta Telegram (`getUpdates`) para evitar desgaste TLS.
 - Reintentos de reset de WiFi usan backoff progresivo para no castigar el stack en cortes largos.
 
-## Arquitectura por tabs (V3.0.5)
+## Arquitectura por tabs (V3.1)
 
 - `00_globals_config.ino`: includes, globals, config runtime
 - `01_security.ino`: autorización y alertas
@@ -129,7 +136,7 @@ const int NUM_REBOOT_ALERT_USERS = sizeof(REBOOT_ALERT_USERS) / sizeof(REBOOT_AL
 
 ### Tras varias horas sin internet no vuelve
 
-V3.0.5 ya incorpora mitigaciones para este escenario:
+V3.1 incorpora mitigaciones para este escenario:
 
 - skip de `getUpdates()` sin internet
 - backoff progresivo de resets WiFi
@@ -147,7 +154,7 @@ Si persiste, revisar logs seriales de `PING`, `WiFi` y `WATCHDOG`.
 
 ```
 Telegram Bot IOT/
-├── telegram_bot_pico_V1.0 ... V3.0.5/
+├── telegram_bot_pico_V1.0 ... V3.1/
 ├── README.md
 └── (otros archivos de pruebas/utilidad)
 ```

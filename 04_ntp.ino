@@ -74,6 +74,9 @@ int getCurrentART_HHMM() {
 }
 
 void maybeResyncNTP() {
+  if (WiFi.status() != WL_CONNECTED || !internetOnline) {
+    return;
+  }
   if (millis() - lastNTPResync < NTP_RESYNC_INTERVAL_MS) {
     return;
   }

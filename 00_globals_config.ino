@@ -1,5 +1,5 @@
 /*
- * telegram_bot_pico V3.0.5 - Globals and config
+ * telegram_bot_pico V3.1 - Globals and config
  * Includes, bot instance, variables, DEBUG macros.
  * Forward declarations for NTP, EEPROM, watchdog.
  */
@@ -18,7 +18,7 @@ UniversalTelegramBot bot(BOT_TOKEN, client);
 String KB_INLINE;
 String KB_OPEN;
 String KB_CLOSE;
-const char* FIRMWARE_VERSION = "V3.0.5";
+const char* FIRMWARE_VERSION = "V3.1";
 
 // Variables de control
 unsigned long lastBotCheck = 0;
@@ -44,6 +44,10 @@ const unsigned long ACTION_DEBOUNCE_MS = 5000; // ms: taps muy seguidos (on/off,
 const unsigned long SEQUENCE_COOLDOWN_MS = 60000; // 20 s: evita ejecutar 2 veces si el usuario tocó 2 veces
 // Filtro global por update_id (At-Least-Once): descarta cualquier update ya procesado, sin importar el comando
 long lastProcessedUpdateId = 0;
+// V3.1: hasta drenar la cola inicial, no se procesan updates viejos despues de un corte/reinicio.
+bool telegramStartupBacklogDrained = false;
+bool rebootAlertSent = false;
+String rebootAlertMessage = "";
 
 // Ejecución diferida: la secuencia OPEN/CLOSE se ejecuta en el loop(), no dentro de handleNewMessages.
 #define PENDING_NONE  0

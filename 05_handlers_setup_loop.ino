@@ -1,7 +1,7 @@
 /*
- * telegram_bot_pico V3.0.5 - handleNewMessages(), setup(), loop()
- * V3.0.5: cache de teclados, reason raw del watchdog, client.stop() en
- * reconexiones WiFi y nowMs() en heartbeat/ISR.
+ * telegram_bot_pico V3.1 - handleNewMessages(), setup(), loop()
+ * V3.1: arranque tolerante a WiFi/Internet caido, drenaje seguro de cola
+ * Telegram post-reinicio y programados marcados antes de ejecutar.
  */
 
 /**
@@ -290,6 +290,84 @@ void handleNewMessages(int numNewMessages) {
 // SETUP Y LOOP
 // ============================================
 
+int drainTelegramBacklog(const char* reason, bool forceDrain) {
+  if (!forceDrain && telegramStartupBacklogDrained) {
+    return 0;
+  }
+
+  DEBUG_PRINT("[SAFEBOOT] Drenando cola de Telegram: ");
+  DEBUG_PRINTLN(reason);
+
+  int totalDrained = 0;
+  long highestUpdateId = bot.last_message_received;
+
+  const int MAX_DRAIN_PAGES = 10;
+
+  // getUpdates puede devolver la cola paginada; limitamos ciclos para no quedar
+  // atrapados si Telegram o la red estan inestables.
+  for (int page = 0; page < MAX_DRAIN_PAGES; page++) {
+    int pendingMsgs = bot.getUpdates(bot.last_message_received + 1);
+    if (pendingMsgs < 0) {
+      DEBUG_PRINTLN("[SAFEBOOT] No se pudo consultar Telegram; drenaje pendiente");
+      return -1;
+    }
+    if (pendingMsgs == 0) {
+      break;
+    }
+
+    totalDrained += pendingMsgs;
+    for (int j = 0; j < pendingMsgs; j++) {
+      if (bot.messages[j].update_id > highestUpdateId) {
+        highestUpdateId = bot.messages[j].update_id;
+      }
+      DEBUG_PRINT("[SAFEBOOT] Ignorado update ");
+      DEBUG_PRINT(bot.messages[j].update_id);
+      DEBUG_PRINT(" de ");
+      DEBUG_PRINT(bot.messages[j].from_name);
+      DEBUG_PRINT(": ");
+      DEBUG_PRINTLN(bot.messages[j].text);
+    }
+
+    bot.last_message_received = highestUpdateId;
+    lastProcessedUpdateId = highestUpdateId;
+    delay(100);
+
+    if (page == MAX_DRAIN_PAGES - 1) {
+      DEBUG_PRINTLN("[SAFEBOOT] Cola grande; se continuara drenando antes de operar");
+      return -1;
+    }
+  }
+
+  telegramStartupBacklogDrained = true;
+  DEBUG_PRINT("[SAFEBOOT] Updates drenados: ");
+  DEBUG_PRINTLN(totalDrained);
+  return totalDrained;
+}
+
+void sendRebootAlertIfNeeded() {
+  if (rebootAlertSent || rebootAlertMessage.length() == 0 || !internetOnline || WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
+  int sentCount = 0;
+  for (int i = 0; i < NUM_REBOOT_ALERT_USERS; i++) {
+    char chatIdStr[21];
+    sprintf(chatIdStr, "%lld", REBOOT_ALERT_USERS[i]);
+    bool sent = bot.sendMessage(String(chatIdStr), rebootAlertMessage, "");
+    if (sent) {
+      sentCount++;
+    }
+    delay(100);
+  }
+
+  if (sentCount > 0) {
+    rebootAlertSent = true;
+    DEBUG_PRINTLN("[SETUP] Alerta de reinicio enviada");
+  } else {
+    DEBUG_PRINTLN("[SETUP] Alerta de reinicio pendiente (Telegram no respondio)");
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   delay(1000);
@@ -310,9 +388,14 @@ void setup() {
     "❓", "🔌", "🔘", "🔄", "⚠️", "🔧"
   };
 
-  DEBUG_PRINTLN("\n=== Bot de Telegram para Raspberry Pi Pico W - V3.0.5 ===");
+  int resetReasonIndex = (int)resetReason;
+  if (resetReasonIndex < 0 || resetReasonIndex > 5) {
+    resetReasonIndex = 0;
+  }
+
+  DEBUG_PRINTLN("\n=== Bot de Telegram para Raspberry Pi Pico W - V3.1 ===");
   DEBUG_PRINT("[SETUP] Causa de reinicio: ");
-  DEBUG_PRINTLN(resetReasonText[resetReason]);
+  DEBUG_PRINTLN(resetReasonText[resetReasonIndex]);
 
   pinMode(16, OUTPUT);
   digitalWrite(16, LOW);
@@ -334,15 +417,33 @@ void setup() {
     DEBUG_PRINTLN("\n[SETUP] WiFi conectado!");
     DEBUG_PRINT("[SETUP] IP: ");
     DEBUG_PRINTLN(WiFi.localIP());
+    lastInternetCheck = millis() - INTERNET_CHECK_INTERVAL_MS - 1;
+
+    int bootPing = WiFi.ping(PING_TARGET);
+    internetOnline = (bootPing >= 0);
+    if (!internetOnline) {
+      wasDisconnected = true;
+      disconnectedAtMillis = millis();
+      disconnectCause = DISCONNECT_INTERNET;
+      DEBUG_PRINTLN("[SETUP] WiFi conectado, pero internet todavia no responde");
+    }
   } else {
-    DEBUG_PRINTLN("\n[SETUP] Error: No se pudo conectar a WiFi");
-    while(1) delay(1000);
+    DEBUG_PRINTLN("\n[SETUP] WiFi no disponible al arranque; se seguira reintentando desde loop()");
+    wasDisconnected = true;
+    internetOnline = false;
+    disconnectedAtMillis = millis();
+    disconnectCause = DISCONNECT_WIFI;
   }
 
   // V2.3: Cargar programaciones desde EEPROM antes de NTP
   initEEPROM();
 
-  initNTP();
+  if (WiFi.status() == WL_CONNECTED && internetOnline) {
+    initNTP();
+  } else {
+    lastNTPResync = millis();
+    DEBUG_PRINTLN("[SETUP] NTP omitido: internet no disponible");
+  }
 
   // V2.3: Guardar epoch de arranque para filtro agresivo post-reinicio
   bootEpoch = getCurrentEpochTime();
@@ -362,20 +463,22 @@ void setup() {
   initKeyboardCache();
 
   // V3.0.5: Alerta de reinicio con causa diagnosticada (rp2040.getResetReason)
-  String rebootMsg;
-  rebootMsg.reserve(180);
-  rebootMsg += resetReasonEmoji[resetReason];
-  rebootMsg += " Sistema reiniciado: ";
-  rebootMsg += resetReasonText[resetReason];
-  rebootMsg += "\nHora: ";
-  rebootMsg += getNTPTimeString();
-  for (int i = 0; i < NUM_REBOOT_ALERT_USERS; i++) {
-    char chatIdStr[21];
-    sprintf(chatIdStr, "%lld", REBOOT_ALERT_USERS[i]);
-    bot.sendMessage(String(chatIdStr), rebootMsg, "");
-    delay(100);
+  rebootAlertMessage.reserve(220);
+  rebootAlertMessage += resetReasonEmoji[resetReasonIndex];
+  rebootAlertMessage += " Sistema reiniciado: ";
+  rebootAlertMessage += resetReasonText[resetReasonIndex];
+  rebootAlertMessage += "\nFirmware: ";
+  rebootAlertMessage += FIRMWARE_VERSION;
+  rebootAlertMessage += "\nHora: ";
+  String bootTimeText = getNTPTimeString();
+  rebootAlertMessage += (bootTimeText.length() > 0) ? bootTimeText : "NTP pendiente";
+
+  if (WiFi.status() == WL_CONNECTED && internetOnline) {
+    drainTelegramBacklog("arranque", false);
+    sendRebootAlertIfNeeded();
+  } else {
+    DEBUG_PRINTLN("[SETUP] Alerta de reinicio pendiente hasta recuperar internet");
   }
-  DEBUG_PRINTLN("[SETUP] Alerta de reinicio enviada");
 
   // V3.0: Inicializar watchdog + timer HW (debe ser lo ultimo de setup)
   initWatchdog();
@@ -422,7 +525,7 @@ void loop() {
         DEBUG_PRINT("[INFO] IP: ");
         DEBUG_PRINTLN(WiFi.localIP());
         // Marcar internet como potencialmente online para forzar ping check
-        lastInternetCheck = 0;
+        lastInternetCheck = millis() - INTERNET_CHECK_INTERVAL_MS - 1;
       } else {
         DEBUG_PRINTLN("\n[WARNING] No se pudo reconectar, reintentando en el proximo ciclo...");
         lastBotCheck = millis();
@@ -541,30 +644,29 @@ void loop() {
         delay(500);
         
         // Re-sync NTP (reloj puede haber derivado tras horas offline)
-        maybeResyncNTP();
+        if (bootEpoch == 0) {
+          initNTP();
+        } else {
+          maybeResyncNTP();
+        }
+        if (bootEpoch == 0) {
+          bootEpoch = getCurrentEpochTime();
+          DEBUG_PRINT("[INFO] bootEpoch actualizado tras reconexion: ");
+          DEBUG_PRINTLN((long)bootEpoch);
+        }
         
         unsigned long offlineSeconds = (millis() - disconnectedAtMillis) / 1000;
         
-        // DEBUG: Ver si hay mensajes pendientes en la cola de Telegram
-        DEBUG_PRINTLN("[DEBUG] Verificando cola de Telegram...");
-        int pendingMsgs = bot.getUpdates(bot.last_message_received + 1);
-        DEBUG_PRINT("[DEBUG] Mensajes en cola durante desconexion: ");
-        DEBUG_PRINTLN(pendingMsgs);
-        if (pendingMsgs > 0) {
-          for (int j = 0; j < pendingMsgs; j++) {
-            DEBUG_PRINT("  -> Msg #");
-            DEBUG_PRINT(j);
-            DEBUG_PRINT(" de ");
-            DEBUG_PRINT(bot.messages[j].from_name);
-            DEBUG_PRINT(": ");
-            DEBUG_PRINT(bot.messages[j].text);
-            DEBUG_PRINT(" (timestamp: ");
-            DEBUG_PRINT(bot.messages[j].date);
-            DEBUG_PRINTLN(")");
-          }
-          // Marcar como procesados para que el filtro bootEpoch los ignore
-          bot.last_message_received = bot.messages[pendingMsgs - 1].update_id;
+        // Descartar mensajes acumulados durante el corte antes de volver a operar.
+        int pendingMsgs = drainTelegramBacklog("reconexion", true);
+        if (pendingMsgs < 0) {
+          wasDisconnected = true;
+          internetOnline = false;
+          DEBUG_PRINTLN("[WARNING] No se pudo drenar Telegram; se reintentara antes de operar");
+          lastBotCheck = millis();
+          return;
         }
+        sendRebootAlertIfNeeded();
         
         // Enviar alerta con causa y reintentos
         String causeStr = (disconnectCause == DISCONNECT_WIFI) ? "WiFi (router)" : "Internet (sin salida)";
@@ -606,6 +708,8 @@ void loop() {
       lastScheduledOpenMinute = thisMinute;
       if (nowEpoch > 0) lastOpenEpoch = nowEpoch;
       DEBUG_PRINTLN("[DEBUG] loop: Ejecutando OPEN programado (única vez)");
+      scheduledOpenHHMM = 0;
+      saveScheduledToEEPROM();  // V3.1: marcar como consumido antes de mover salidas
       for (int i = 0; i < NUM_AUTHORIZED_USERS; i++) {
         char chatIdStr[21];
         sprintf(chatIdStr, "%lld", AUTHORIZED_USERS[i]);
@@ -613,8 +717,6 @@ void loop() {
         delay(100);
       }
       executeOpenSequence();
-      scheduledOpenHHMM = 0;
-      saveScheduledToEEPROM();  // V2.3: Persistencia tras ejecución
       for (int i = 0; i < NUM_AUTHORIZED_USERS; i++) {
         char chatIdStr[21];
         sprintf(chatIdStr, "%lld", AUTHORIZED_USERS[i]);
@@ -626,6 +728,8 @@ void loop() {
       lastScheduledCloseMinute = thisMinute;
       if (nowEpoch > 0) lastCloseEpoch = nowEpoch;
       DEBUG_PRINTLN("[DEBUG] loop: Ejecutando CLOSE programado (única vez)");
+      scheduledCloseHHMM = 0;
+      saveScheduledToEEPROM();  // V3.1: marcar como consumido antes de mover salidas
       for (int i = 0; i < NUM_AUTHORIZED_USERS; i++) {
         char chatIdStr[21];
         sprintf(chatIdStr, "%lld", AUTHORIZED_USERS[i]);
@@ -633,8 +737,6 @@ void loop() {
         delay(100);
       }
       executeCloseSequence();
-      scheduledCloseHHMM = 0;
-      saveScheduledToEEPROM();  // V2.3: Persistencia tras ejecución
       for (int i = 0; i < NUM_AUTHORIZED_USERS; i++) {
         char chatIdStr[21];
         sprintf(chatIdStr, "%lld", AUTHORIZED_USERS[i]);
@@ -645,6 +747,16 @@ void loop() {
 
     // Solo consultar Telegram si hay internet confirmado
     if (internetOnline) {
+      if (!telegramStartupBacklogDrained) {
+        int drained = drainTelegramBacklog("primer ciclo online", false);
+        if (drained < 0) {
+          internetOnline = false;
+          lastBotCheck = millis();
+          return;
+        }
+        sendRebootAlertIfNeeded();
+      }
+
       // V3.0: Cerrar conexión TLS antes de getUpdates para limpiar zombis
       client.stop();
       
